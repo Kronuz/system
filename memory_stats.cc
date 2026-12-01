@@ -31,9 +31,12 @@
 #  endif
 #endif
 
-#include <utility>                  // for std::pair / std::make_pair (used on every platform;
-                                    // only the Linux branch below pulls a C++ header transitively,
-                                    // so FreeBSD's trimmed libc++ needs this explicitly)
+#include <algorithm>                // for std::min
+#include <charconv>                 // for std::from_chars
+#include <optional>                 // for std::optional
+#include <string>                   // for std::string
+#include <string_view>              // for std::string_view
+#include <utility>                  // for std::pair / std::make_pair
 
 #include <errno.h>                  // for errno
 #include <sys/param.h>              // for statfs
@@ -56,17 +59,193 @@
 #include <ios>
 #include <iostream>
 #include <fstream>
-#include <string>
+#include <fcntl.h>                  // for O_RDONLY
 #include <sys/sysinfo.h>            // for sysinfo
 #include <sys/statvfs.h>            // for statvfs
 #include <sys/vfs.h>                // for statfs
 #endif
+
+#include "io.hh"                    // for io::open, io::read, io::close (Kronuz/io)
 
 // Logging seam (see system_trace.h) -- no-op by default; error:: appears only in L_* args.
 #ifdef SYSTEM_TRACE_HEADER
 #  include SYSTEM_TRACE_HEADER
 #else
 #  include "system_trace.h"
+#endif
+
+
+namespace {
+
+// Past this a cgroup limit is a "no limit" sentinel (v1 reports LONG_MAX rounded to a page).
+constexpr uint64_t cgroup_no_limit = uint64_t(1) << 62;
+
+std::string_view trim(std::string_view s)
+{
+	constexpr std::string_view blanks = " \t\r\n";
+	const auto first = s.find_first_not_of(blanks);
+	if (first == std::string_view::npos) {
+		return {};
+	}
+	return s.substr(first, s.find_last_not_of(blanks) - first + 1);
+}
+
+std::optional<uint64_t> parse_unsigned(std::string_view s)
+{
+	uint64_t value = 0;
+	const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+	if (ec != std::errc{} || end != s.data() + s.size()) {
+		return std::nullopt;
+	}
+	return value;
+}
+
+// The value of a "Key:   <n> kB" line of /proc/meminfo, in bytes.
+std::optional<uint64_t> meminfo_bytes(std::string_view contents, std::string_view key)
+{
+	for (size_t pos = 0; pos < contents.size();) {
+		auto eol = contents.find('\n', pos);
+		auto line = contents.substr(pos, eol == std::string_view::npos ? eol : eol - pos);
+		pos = eol == std::string_view::npos ? contents.size() : eol + 1;
+		if (line.size() > key.size() && line.substr(0, key.size()) == key && line[key.size()] == ':') {
+			auto value = trim(line.substr(key.size() + 1));
+			if (value.size() > 3 && value.substr(value.size() - 3) == " kB") {
+				value = trim(value.substr(0, value.size() - 3));
+				if (auto kib = parse_unsigned(value)) {
+					return *kib * 1024;
+				}
+			}
+			return std::nullopt;
+		}
+	}
+	return std::nullopt;
+}
+
+}  // namespace
+
+
+std::optional<uint64_t> parse_cgroup_memory_limit(std::string_view contents)
+{
+	// A limit of 0 holds no process, so it is no limit either.
+	auto limit = parse_unsigned(trim(contents));  // "max" does not parse
+	if (!limit || *limit == 0 || *limit >= cgroup_no_limit) {
+		return std::nullopt;
+	}
+	return limit;
+}
+
+
+std::string parse_cgroup_path(std::string_view contents, std::string_view controller)
+{
+	for (size_t pos = 0; pos < contents.size();) {
+		auto eol = contents.find('\n', pos);
+		auto line = contents.substr(pos, eol == std::string_view::npos ? eol : eol - pos);
+		pos = eol == std::string_view::npos ? contents.size() : eol + 1;
+		// "hierarchy:controllers:path"
+		auto first = line.find(':');
+		auto second = first == std::string_view::npos ? first : line.find(':', first + 1);
+		if (second == std::string_view::npos) {
+			continue;
+		}
+		auto hierarchy = line.substr(0, first);
+		auto controllers = line.substr(first + 1, second - first - 1);
+		bool match = false;
+		if (controller.empty()) {
+			match = hierarchy == "0" && controllers.empty();
+		} else {
+			for (size_t at = 0; !match && at <= controllers.size();) {
+				auto comma = controllers.find(',', at);
+				match = controllers.substr(at, comma == std::string_view::npos ? comma : comma - at) == controller;
+				at = comma == std::string_view::npos ? controllers.size() + 1 : comma + 1;
+			}
+		}
+		if (match) {
+			return std::string(line.substr(second + 1));
+		}
+	}
+	return {};
+}
+
+
+std::pair<int64_t, int64_t> parse_meminfo_ram(std::string_view contents)
+{
+	auto total = meminfo_bytes(contents, "MemTotal");
+	auto available = meminfo_bytes(contents, "MemAvailable");
+	if (!total || !available) {
+		return std::make_pair(0, 0);
+	}
+	const auto free_memory = static_cast<int64_t>(std::min(*available, *total));
+	return std::make_pair(static_cast<int64_t>(*total) - free_memory, free_memory);
+}
+
+
+uint64_t sysinfo_bytes(unsigned long totalram, unsigned int mem_unit)
+{
+	return static_cast<uint64_t>(totalram) * (mem_unit ? mem_unit : 1);
+}
+
+
+uint64_t limit_total_ram(uint64_t physical, std::optional<uint64_t> limit)
+{
+	return limit ? std::min(physical, *limit) : physical;
+}
+
+
+#if defined(__linux__)
+// The whole of a file, if it can be read.
+static std::optional<std::string> read_file(const std::string& path)
+{
+	int fd = io::open(path.c_str(), O_RDONLY);
+	if (fd == -1) {
+		return std::nullopt;
+	}
+	std::string contents;
+	char buffer[4096];
+	ssize_t n;
+	while ((n = io::read(fd, buffer, sizeof(buffer))) > 0) {
+		contents.append(buffer, static_cast<size_t>(n));
+	}
+	io::close(fd);
+	if (n == -1) {
+		return std::nullopt;
+	}
+	return contents;
+}
+
+
+// The smallest limit in `file` of the cgroup at `path` under `base` and each ancestor up to `base`.
+static std::optional<uint64_t> cgroup_limit(const std::string& base, std::string path, const char* file)
+{
+	std::optional<uint64_t> limit;
+	while (!path.empty() && path.back() == '/') {
+		path.pop_back();
+	}
+	for (;;) {
+		if (auto contents = read_file(base + path + "/" + file)) {
+			if (auto found = parse_cgroup_memory_limit(*contents)) {
+				limit = limit ? std::min(*limit, *found) : found;
+			}
+		}
+		auto slash = path.rfind('/');
+		if (slash == std::string::npos) {
+			return limit;
+		}
+		path.erase(slash);
+	}
+}
+
+
+static std::optional<uint64_t> cgroup_memory_limit()
+{
+	std::string v2_path, v1_path;
+	if (auto self = read_file("/proc/self/cgroup")) {
+		v2_path = parse_cgroup_path(*self, "");
+		v1_path = parse_cgroup_path(*self, "memory");
+	}
+	auto v2 = cgroup_limit("/sys/fs/cgroup", v2_path, "memory.max");
+	auto v1 = cgroup_limit("/sys/fs/cgroup/memory", v1_path, "memory.limit_in_bytes");
+	return v2 && v1 ? std::min(*v2, *v1) : (v2 ? v2 : v1);
+}
 #endif
 
 
@@ -89,6 +268,11 @@ std::pair<int64_t, int64_t> get_current_ram()
 							   (int64_t)vm_stats.wire_count) * (int64_t)page_size;
 		return std::make_pair(used_memory, free_memory);
 	}
+#elif defined(__linux__)
+	if (auto contents = read_file("/proc/meminfo")) {
+		return parse_meminfo_ram(*contents);
+	}
+	L_ERR("ERROR: Unable to read /proc/meminfo");
 #endif
 	return std::make_pair(0, 0);
 }
@@ -150,7 +334,7 @@ uint64_t get_total_ram()
 		L_ERR("ERROR: Unable to get total memory size: sysinfo(): {} ({}): {}", error::name(errno), errno, error::description(errno));
 		return 0;
 	}
-	total_ram = info.totalram;
+	total_ram = limit_total_ram(sysinfo_bytes(info.totalram, info.mem_unit), cgroup_memory_limit());
 #else
 	L_WARNING_ONCE("WARNING: No way of getting total memory size.");
 #endif

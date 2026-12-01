@@ -131,12 +131,14 @@ int main(int argc, char** argv)
 	CHECK(rss_before <= total_ram);
 	CHECK(virtual_before >= rss_before);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 	const auto [used_ram, free_ram] = get_current_ram();
 	CHECK(used_ram > 0);
 	CHECK(free_ram >= 0);
-	CHECK(static_cast<uint64_t>(used_ram) <= total_ram);
+#ifdef __APPLE__
+	CHECK(static_cast<uint64_t>(used_ram) <= total_ram);       // Linux's pair is the host's, and total_ram may be a container's
 	CHECK(static_cast<uint64_t>(free_ram) <= total_ram);
+#endif
 #endif
 
 	const uint64_t virtual_total = get_total_virtual_memory();

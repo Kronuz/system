@@ -15,8 +15,9 @@ banners, and resource-limit checks.
 ## ✨ Highlights
 
 - **File descriptors.** Open and maximum, per process and system-wide.
-- **Memory.** Total RAM, the process's resident or virtual size, and total virtual
-  memory.
+- **Memory.** Total RAM (on Linux the smaller of physical memory and the cgroup limit,
+  v1 or v2, so a container reports what it can use), the used and free pair
+  (macOS, Linux), the process's resident or virtual size, and total virtual memory.
 - **Disk.** Total and free bytes and inodes of the filesystem that holds the current
   directory.
 - **Identification.** `check_compiler()`, `check_OS()`, and `check_architecture()`
@@ -77,7 +78,8 @@ process- or machine-wide number per call is what you need.
 
 Not for:
 
-- **Per-thread or cgroup-aware accounting.** The numbers are process- and machine-wide.
+- **Per-thread or per-cgroup accounting.** Only total RAM reads the cgroup limit; the used
+  and free pair and the other numbers are process- and machine-wide.
 - **Hot paths.** Every call re-queries the operating system; nothing is cached.
 - **Windows.** The probes read `/proc`, `sysctl`, and POSIX `statvfs`.
 
