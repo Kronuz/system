@@ -159,7 +159,11 @@ int main() {
 	CHECK(get_total_ram() <= sysinfo_bytes(info.totalram, info.mem_unit));
 #endif
 	CHECK(get_current_memory_by_process() > 0);
+#ifdef __linux__
+	CHECK(get_total_virtual_memory() == sysinfo_bytes(info.totalswap, info.mem_unit));  // the swap: 0 with none
+#else
 	CHECK(get_total_virtual_memory() > 0);
+#endif
 
 	uint64_t total_disk = get_total_disk_size();
 	uint64_t free_disk = get_free_disk_size();

@@ -441,7 +441,7 @@ uint64_t get_total_virtual_memory()
 		L_ERR("ERROR: Unable to get total virtual memory size: sysinfo(): {} ({}): {}", error::name(errno), errno, error::description(errno));
 		return 0;
 	}
-	total_virtual_memory = info.totalswap;
+	total_virtual_memory = sysinfo_bytes(info.totalswap, info.mem_unit);  // the swap; a host may have none
 #else
 	L_WARNING_ONCE("WARNING: No way of getting total virtual memory size.");
 #endif
